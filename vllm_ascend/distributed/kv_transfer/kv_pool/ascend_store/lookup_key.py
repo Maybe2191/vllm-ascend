@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
 # Request token counts are unsigned 32-bit values.
 _LOOKUP_INT_BYTES_LEN = 4
+_QOS_LOOKUP_SHUTDOWN_TIMEOUT_S = 60
 
 
 def get_zmq_rpc_path_lookup(vllm_config: VllmConfig) -> str:
@@ -214,6 +215,13 @@ class LookupKeyServer:
     def close(self):
         if self._closed:
             return
-        self._closed = True
         self.running = False
-        self.thread.join()
+        if getattr(self.pool_worker.m_store, "qos_pool", None) is not None:
+            self.thread.join(timeout=_QOS_LOOKUP_SHUTDOWN_TIMEOUT_S)
+            if self.thread.is_alive():
+                # Leave the pool and registrations intact while a lookup can
+                # still access them. A later shutdown can retry the join.
+                raise TimeoutError("QoS lookup server did not stop")
+        else:
+            self.thread.join()
+        self._closed = True

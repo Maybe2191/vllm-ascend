@@ -59,6 +59,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler imp
     KVPoolScheduler,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker, KVPoolWorker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.qos import get_request_qos_policy
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
@@ -174,6 +175,9 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def __init__(self, vllm_config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig | None = None):
         super().__init__(vllm_config=vllm_config, role=role, kv_cache_config=kv_cache_config)
+        qos_policy = get_request_qos_policy(vllm_config)
+        if qos_policy is not None and kv_cache_config is not None and len(kv_cache_config.kv_cache_groups) != 1:
+            raise ValueError("KV QoS currently requires exactly one KV cache group")
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         if "consumer_is_to_put" in extra_config:
@@ -288,6 +292,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def shutdown(self):
         """Stop store users before closing the backend's native resources."""
+        self._qos_closing = True
         try:
             if self.connector_scheduler is not None:
                 client = self.connector_scheduler.client
@@ -429,6 +434,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             cast(LayerwiseKVPoolWorker, self.connector_worker).prepare_layerwise_step(connector_metadata)
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
+        if getattr(self, "_qos_closing", False):
+            raise RuntimeError("QoS connector is shutting down")
         assert self.connector_worker is not None
         metadata = self._get_connector_metadata()
         self._current_step_has_real_forward = forward_context is not None
@@ -501,6 +508,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def save_kv_layer(
         self, layer_name: str, kv_layer: torch.Tensor, attn_metadata: "AttentionMetadata", **kwargs
     ) -> None:
+        if getattr(self, "_qos_closing", False):
+            raise RuntimeError("QoS connector is shutting down")
         if not self.use_layerwise:
             return
 

@@ -26,11 +26,12 @@ from contextvars import ContextVar
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from pydantic import ConfigDict, Field, StrictBool, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
+from vllm_ascend.ai_qos import LEVEL_TO_QOS, normalize_kv_priority
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
@@ -507,6 +508,96 @@ class ExpertOffloadConfig:
         return self
 
 
+HCCL_QOS_BY_PRIORITY = LEVEL_TO_QOS
+
+
+@config
+class KvTransferQosConfig:
+    """Request-level KV QoS, parsed with the other Ascend sub-configs."""
+
+    enabled: StrictBool = True
+    request_priority: StrictBool = False
+    default_priority: Literal["low", "medium", "high"] = "low"
+    log: StrictBool = False
+    resource_config: dict[str, Any] | None = None
+
+    @field_validator("default_priority", mode="before")
+    @classmethod
+    def _normalize_default_priority(cls, value: Any) -> str:
+        qos = normalize_kv_priority(value)
+        return next(name for name, number in LEVEL_TO_QOS.items() if number == qos)
+
+    @field_validator("resource_config")
+    @classmethod
+    def _validate_resource_config(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is not None:
+            if "store" in value or "comm_resource_config" in value:
+                raise ValueError("resource_config must use flat literal comm_resource_config.* keys")
+            if "comm_resource_config.qos" in value:
+                raise ValueError("resource_config.qos is selected by the low/medium/high priority")
+            # The native initializer consumes JSON, including on spawned workers.
+            try:
+                json.dumps(value, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("resource_config must contain JSON-serializable values") from exc
+        return value
+
+    def get_qos(self, priority: Any = None) -> int:
+        return normalize_kv_priority(self.default_priority if priority is None else priority)
+
+    def validate_transfer(self, transfer: Any) -> None:
+        extra = transfer.kv_connector_extra_config if transfer is not None else {}
+        if extra.get("kv_qos") is not None:
+            raise ValueError("move legacy kv_qos configuration to additional_config.ai_qos.kv_transfer")
+        if not self.enabled:
+            return
+        if transfer is None or transfer.kv_connector not in (
+            "AscendStoreConnector",
+            "MooncakeConnectorV1",
+            "MooncakeLayerwiseConnector",
+        ):
+            raise ValueError("KV QoS requires AscendStoreConnector, MooncakeConnectorV1 or MooncakeLayerwiseConnector")
+        if "qos_priority" in extra:
+            raise ValueError("ai_qos.kv_transfer conflicts with explicit qos_priority")
+        if transfer.kv_connector == "AscendStoreConnector":
+            if extra.get("backend", "mooncake").lower() != "mooncake" or extra.get("use_layerwise", False):
+                raise ValueError("KV QoS requires mooncake and use_layerwise=false")
+
+
+@config
+class CollectiveCommunicationQosConfig:
+    """QoS configuration for HCCL collective communication groups."""
+
+    enabled: bool = False
+    default_priority: Literal["low", "medium", "high"] = "medium"
+    manual: dict[str, Literal["low", "medium", "high"]] = dataclasses.field(default_factory=dict)
+
+    @field_validator("manual")
+    @classmethod
+    def _validate_group_names(cls, manual: dict[str, str]) -> dict[str, str]:
+        if any(not group_name for group_name in manual):
+            raise ValueError("ai_qos.collective_communication.manual group names must be non-empty strings")
+        return manual
+
+    def get_qos(self, group_name: str) -> int | None:
+        if not self.enabled:
+            return None
+        priority = self.manual.get(group_name, self.default_priority)
+        return HCCL_QOS_BY_PRIORITY[priority]
+
+
+@config
+class AiQosConfig:
+    """Ascend AI QoS configuration."""
+
+    # Preserve the KV PR contract: omitted section is off; an explicit section
+    # enables KV QoS unless enabled=false is supplied.
+    kv_transfer: KvTransferQosConfig = dataclasses.field(default_factory=lambda: KvTransferQosConfig(enabled=False))
+    collective_communication: CollectiveCommunicationQosConfig = dataclasses.field(
+        default_factory=CollectiveCommunicationQosConfig
+    )
+
+
 @config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
@@ -737,6 +828,8 @@ class AscendConfig:
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
+
+    ai_qos: AiQosConfig = dataclasses.field(default_factory=AiQosConfig)
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
@@ -2136,6 +2229,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     # vllm_config run here, explicitly, before the instance is usable. This is
     # the single legitimate entry point — bypassing the factory leaves derived
     # fields at their sentinel defaults.
+    new_config.ai_qos.kv_transfer.validate_transfer(getattr(vllm_config, "kv_transfer_config", None))
     new_config.derive_and_validate(vllm_config)
     new_config.quantized_all_reduce_config._validate_preconditions(vllm_config)
     new_config.rl_config.apply(new_config)

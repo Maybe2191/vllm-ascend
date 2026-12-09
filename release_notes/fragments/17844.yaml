@@ -1,0 +1,15 @@
+pr: 17844
+entries:
+  - category: feature
+    text: >-
+      Added request-level Mooncake KV transfer priority through
+      the ai_qos.kv_transfer object of --additional-config for Store GET/PUT, PD READ and
+      layerwise PD WRITE. Low, medium and high select QoS 2, 4 and 6;
+      omitting this configuration preserves existing transfer behavior.
+  - category: config
+    text: >-
+      When migrating from the KV QoS development branch, move --ai-qos or
+      kv_connector_extra_config.kv_qos into the ai_qos.kv_transfer object of
+      --additional-config. Legacy request priority labels 0, 3 and 7 are
+      accepted as aliases for 2, 4 and 6, but both PD peers must use the same
+      new lane mapping.

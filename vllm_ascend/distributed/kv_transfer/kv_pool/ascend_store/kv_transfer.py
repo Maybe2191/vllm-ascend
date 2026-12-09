@@ -855,7 +855,10 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         keys = [keys[index] for index in missing_indices]
         adds = [boundary_values[key][0] for key in keys]
         sizes = [boundary_values[key][1] for key in keys]
-        result = self.m_store.put(keys, adds, sizes)
+        if req_meta.kv_priority is None:
+            result = self.m_store.put(keys, adds, sizes)
+        else:
+            result = self.m_store.put_request(req_meta.req_id, req_meta.kv_priority, keys, adds, sizes)
         if isinstance(result, list):
             if len(result) != len(keys) or not all(result):
                 return False
@@ -1155,6 +1158,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 if put_result is None:
                     logger.error("KV store returned no bulk PUT status for request %s", req_id)
                     return False
+            elif req_meta.kv_priority is not None:
+                put_result = self.m_store.put_request(req_meta.req_id, req_meta.kv_priority, keys, addrs, sizes)
             else:
                 put_result = self.m_store.put(keys, addrs, sizes)
             if isinstance(put_result, list):
@@ -1341,7 +1346,15 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 key_list[:3],
             )
             load_get_start = time.perf_counter() if self._record_operation_cb is not None else 0.0
-            if memory_locations is None:
+            if req_meta.kv_priority is not None:
+                try:
+                    ret = self.m_store.get_request(
+                        req_meta.req_id, req_meta.kv_priority, key_list, addr_list, size_list
+                    )
+                except Exception:
+                    logger.exception("KV QoS async GET failed for request %s", req_id)
+                    ret = None
+            elif memory_locations is None:
                 ret = self.m_store.get(key_list, addr_list, size_list)
             else:
                 ret = get_bulk_by_memory_location(

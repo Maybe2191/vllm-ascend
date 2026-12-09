@@ -625,7 +625,8 @@ class TestMooncakeBackendSetup(unittest.TestCase):
                 self.assertNotIn("tenant_id", store.setup.call_args.kwargs)
                 set_device.assert_called_once_with(3)
 
-    def test_init_preserves_configured_engine_selection(self):
+    @patch.object(mooncake_module, "get_request_qos_policy", return_value=None)
+    def test_init_preserves_configured_engine_selection(self, _policy):
         config = _make_mooncake_store_config()
         for fabric_mem, resource_config, expected_fabric, expected_independent in (
             ("0", "", False, False),
@@ -647,7 +648,8 @@ class TestMooncakeBackendSetup(unittest.TestCase):
                 self.assertEqual(os.environ["ASCEND_ENABLE_USE_FABRIC_MEM"], fabric_mem)
                 self.assertEqual(os.environ["ASCEND_GLOBAL_RESOURCE_CONFIG"], resource_config)
 
-    def test_shared_engine_preserves_configured_pool_and_local_buffer(self):
+    @patch.object(mooncake_module, "get_request_qos_policy", return_value=None)
+    def test_shared_engine_preserves_configured_pool_and_local_buffer(self, _policy):
         config = _make_mooncake_store_config()
         with (
             patch.dict(os.environ, {"ASCEND_ENABLE_USE_FABRIC_MEM": "0", "ASCEND_GLOBAL_RESOURCE_CONFIG": ""}),
@@ -870,6 +872,32 @@ class TestMooncakeSupportsExistPrefetch(unittest.TestCase):
 
 
 class TestMooncakeBackendMethods(unittest.TestCase):
+    def test_qos_put_reports_boolean_success_and_preserves_get_status(self):
+        backend = self._make_backend()
+        backend.qos_policy = MagicMock()
+        backend.qos_policy.select.return_value = 7
+        backend.qos_policy.log_enabled = False
+        backend.qos_pool = MagicMock()
+        backend.qos_pool.transfer.return_value = [0, 0]
+        keys, addrs, sizes = ["k1", "k2"], [[100], [200]], [[16], [16]]
+        with patch.object(backend, "_build_replicate_config", return_value=None):
+            result = backend.put_request("r", 7, keys, addrs, sizes)
+        self.assertEqual(result, [True, True])
+        self.assertTrue(all(type(value) is bool for value in result))
+        backend.qos_pool.transfer.assert_called_once_with(7, "put", keys, addrs, sizes, None)
+        self.assertEqual(backend.get_request("r", 7, keys, addrs, sizes), [0, 0])
+
+    def test_qos_put_propagates_pool_failure(self):
+        backend = self._make_backend()
+        backend.qos_policy = MagicMock()
+        backend.qos_pool = MagicMock()
+        backend.qos_pool.transfer.side_effect = RuntimeError("native PUT failed")
+        with (
+            patch.object(backend, "_build_replicate_config", return_value=None),
+            self.assertRaisesRegex(RuntimeError, "native PUT failed"),
+        ):
+            backend.put_request("r", 7, ["k"], [[100]], [[16]])
+
     def _make_backend(self):
         with (
             patch.dict(os.environ, {"MOONCAKE_CONFIG_PATH": "/dev/null"}),
@@ -1169,7 +1197,8 @@ class TestMooncakeStoreQosValidation(unittest.TestCase):
             with self.subTest(config=config), patch.dict(os.environ, {self._ENV: json.dumps(config)}):
                 _validate_store_qos()
 
-    def test_init_rejects_invalid_store_qos(self):
+    @patch.object(mooncake_module, "get_request_qos_policy", return_value=None)
+    def test_init_rejects_invalid_store_qos(self, _policy):
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
             json.dump({"metadata_server": "192.168.0.1:2379"}, f)
             path = f.name
@@ -1286,7 +1315,8 @@ class TestMooncakeStoreQosInjection(unittest.TestCase):
             ):
                 _inject_store_qos(_qos_config(3))
 
-    def test_init_injects_qos_before_validation(self):
+    @patch.object(mooncake_module, "get_request_qos_policy", return_value=None)
+    def test_init_injects_qos_before_validation(self, _policy):
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
             json.dump({"metadata_server": "192.168.0.1:2379"}, f)
             path = f.name
@@ -1303,7 +1333,8 @@ class TestMooncakeStoreQosInjection(unittest.TestCase):
         finally:
             os.unlink(path)
 
-    def test_init_without_extra_config_does_not_inject(self):
+    @patch.object(mooncake_module, "get_request_qos_policy", return_value=None)
+    def test_init_without_extra_config_does_not_inject(self, _policy):
         # The scheduler client is created without an extra_config; it must not
         # touch ASCEND_GLOBAL_RESOURCE_CONFIG (only the worker process owns
         # the environment the HIXL store reads).

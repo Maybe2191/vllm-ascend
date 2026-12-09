@@ -43,6 +43,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     normalize_block_ids_by_group,
     uses_hybrid_kv_cache,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.qos import get_request_qos_policy
 
 
 def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
@@ -56,12 +57,15 @@ def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
 class BaseKVPoolScheduler(ABC):
     """Shared request tracking, metadata, and cache lifecycle for pool schedulers."""
 
+    qos_policy = None
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
         use_layerwise: bool,
         kv_cache_config: KVCacheConfig | None = None,
     ):
+        self.qos_policy = get_request_qos_policy(vllm_config)
         self.vllm_config = vllm_config
         self.use_layerwise = use_layerwise
         self.kv_cache_config = kv_cache_config
@@ -662,6 +666,13 @@ class BaseKVPoolScheduler(ABC):
         Also, calling this function will reset the state of the connector.
         """
         force_skip_save = self.kv_role == "kv_consumer"
+        # Preserve priorities before finished/preempted request state is retired.
+        request_priorities = {}
+        if self.qos_policy is not None:
+            request_priorities = {
+                req_id: self.qos_policy.request_priority(request)
+                for req_id, (request, _) in self._unfinished_requests.items()
+            }
 
         cancelled_load_req_ids = set()
         for finished_req_id in scheduler_output.finished_req_ids:
@@ -767,6 +778,10 @@ class BaseKVPoolScheduler(ABC):
         self._finished_partial_tail_metas.clear()
         for req_meta in meta.requests:
             self.retain_blocks_for_save(req_meta)
+        if self.qos_policy is not None:
+            for req_meta in meta.requests:
+                if req_meta.kv_priority is None:
+                    req_meta.kv_priority = request_priorities[req_meta.req_id]
         return meta
 
     def _handle_boundary_state_offloads(
@@ -1047,6 +1062,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             num_prompt_tokens=request.num_prompt_tokens,
             completed_token_len=request.num_computed_tokens,
             boundary_puts=mamba_puts,
+            kv_priority=self.qos_policy.request_priority(request) if self.qos_policy is not None else None,
         )
         req_meta.boundary_puts = [*self._partial_tail_non_mamba_puts(req_meta), *mamba_puts]
         assert request.request_id not in self._finished_partial_tail_metas

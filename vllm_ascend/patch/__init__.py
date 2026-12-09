@@ -1554,3 +1554,12 @@
 #       Remove the verifier override once native Kimi defaults dispatch through
 #       the platform's attention/cache configuration interface.
 #
+
+# ** File: platform/patch_ai_qos_request.py **
+#   Target: vllm.v1.engine.input_processor.InputProcessor._validate_params
+#   Why: Validate kv_transfer_params.kv_priority before scheduler submission.
+#   How: Installed once by NPUPlatform.check_and_update_config when KV QoS is
+#        enabled. Each InputProcessor snapshots its typed Ascend QoS policy.
+#        Invalid request labels use upstream VLLMValidationError.
+#   Related PR: vllm-ascend #17844; the upstream request schema has no KV QoS field.
+#   Future Plan: Remove this hook when upstream exposes connector request validation.

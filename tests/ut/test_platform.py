@@ -1,5 +1,6 @@
 import argparse
 import importlib
+import json
 import logging
 import os
 from copy import deepcopy
@@ -17,11 +18,12 @@ from vllm.platforms.interface import Platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import AttentionSelectorConfig  # type: ignore
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
+from vllm_ascend.ascend_forward_context import MoECommType, mrv2_draft_routing_context, override_mrv2_in_profile_run
+from vllm_ascend.quantization.quant_type import QuantType
 
 from tests.ut.base import TestBase
 from tests.ut.graph_dispatch_fixture import CudagraphDispatcher
 from vllm_ascend.ascend_config import EplbConfig
-from vllm_ascend.ascend_forward_context import MoECommType, mrv2_draft_routing_context, override_mrv2_in_profile_run
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.platform import (
@@ -38,7 +40,6 @@ from vllm_ascend.platform import (
     _validate_parallel_config,
     _validate_target_dcp_config,
 )
-from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     AscendDeviceType,
@@ -319,9 +320,8 @@ def test_v4_index_cache_recomputes_first_local_c4(stage_start, pattern):
     ],
 )
 def test_ascend_sequence_parallel_moe_supports_dp1(dp_size, tp_size, enable_ep, all2all_backend, expected):
-    from vllm.config.parallel import ParallelConfig
-
     import vllm_ascend.patch.platform.patch_parallel_config  # noqa: F401
+    from vllm.config.parallel import ParallelConfig
 
     config = ParallelConfig(
         data_parallel_size=dp_size,
@@ -397,9 +397,8 @@ def test_validate_target_dcp_config_rejects_gqa_dcp(pcp_size):
 
 @pytest.mark.parametrize("dcp_size", [2, 16])
 def test_parallel_config_preserves_upstream_pcp_dcp_sizes(dcp_size):
-    from vllm.config.parallel import ParallelConfig
-
     import vllm_ascend.patch.platform.patch_parallel_config  # noqa: F401
+    from vllm.config.parallel import ParallelConfig
 
     config = ParallelConfig(
         tensor_parallel_size=8,
@@ -606,8 +605,9 @@ def test_setup_compile_backend_disables_static_kernel_flags_without_cudagraph():
 
 @pytest.mark.parametrize("use_custom_path", [True, False])
 def test_platform_startup_log_directory(tmp_path, monkeypatch, use_custom_path):
-    import vllm_ascend.ascend_config as ascend_config
     import vllm_ascend.logger as ascend_logger
+
+    import vllm_ascend.ascend_config as ascend_config
 
     default_dir = tmp_path / "default"
     custom_dir = tmp_path / "custom"
@@ -1162,25 +1162,29 @@ class TestNPUPlatform(TestBase):
     @patch("vllm_ascend.utils.adapt_patch")
     @patch("vllm_ascend.quantization.configs.modelslim_config.AscendModelSlimConfig")
     def test_pre_register_and_update_with_parser(self, mock_quant_config, mock_adapt_patch):
-        mock_parser = MagicMock()
-        mock_action = MagicMock()
-        mock_action.choices = ["awq", "gptq"]
-        dtype_action = MagicMock()
-        dtype_action.choices = ["auto"]
-        mock_parser._option_string_actions = {
-            "--quantization": mock_action,
-            "--kv-cache-dtype": dtype_action,
-        }
+        parser = argparse.ArgumentParser()
+        additional_action = parser.add_argument("--additional-config", type=json.loads, default={})
+        quant_action = parser.add_argument("--quantization", choices=["awq", "gptq"])
+        dtype_action = parser.add_argument("--kv-cache-dtype", choices=["auto"])
 
-        self.platform.pre_register_and_update(mock_parser)
+        self.platform.pre_register_and_update(parser)
 
         mock_adapt_patch.assert_called_once_with(is_global_patch=True)
 
-        self.assertTrue(ASCEND_QUANTIZATION_METHOD in mock_action.choices)
-        self.assertEqual(len(mock_action.choices), 3)  # original 2 + ascend
+        assert isinstance(quant_action.choices, list)
+        assert isinstance(dtype_action.choices, list)
+        self.assertTrue(ASCEND_QUANTIZATION_METHOD in quant_action.choices)
+        self.assertEqual(len(quant_action.choices), 3)  # original 2 + ascend
         self.assertIn("int8", dtype_action.choices)
         self.assertIn("mxfp8", dtype_action.choices)
         self.assertEqual(dtype_action.choices.count("auto"), 1)
+        self.assertNotIn("--ai-qos", parser._option_string_actions)
+        self.assertIs(type(additional_action), argparse._StoreAction)
+        args = parser.parse_args(
+            ["--additional-config", '{"enable_cpu_binding":false,"ai_qos":{"kv_transfer":{"default_priority":"high"}}}']
+        )
+        self.assertFalse(args.additional_config["enable_cpu_binding"])
+        self.assertEqual(args.additional_config["ai_qos"]["kv_transfer"]["default_priority"], "high")
 
     @patch("vllm_ascend.utils.adapt_patch")
     @patch("vllm_ascend.quantization.configs.modelslim_config.AscendModelSlimConfig")
@@ -1192,25 +1196,25 @@ class TestNPUPlatform(TestBase):
     @patch("vllm_ascend.utils.adapt_patch")
     @patch("vllm_ascend.quantization.configs.modelslim_config.AscendModelSlimConfig")
     def test_pre_register_and_update_with_parser_no_quant_action(self, mock_quant_config, mock_adapt_patch):
-        mock_parser = MagicMock()
-        mock_parser._option_string_actions = {}
+        parser = argparse.ArgumentParser()
 
-        self.platform.pre_register_and_update(mock_parser)
+        self.platform.pre_register_and_update(parser)
 
         mock_adapt_patch.assert_called_once_with(is_global_patch=True)
+        self.assertNotIn("--ai-qos", parser._option_string_actions)
 
     @patch("vllm_ascend.utils.adapt_patch")
     @patch("vllm_ascend.quantization.configs.modelslim_config.AscendModelSlimConfig")
     def test_pre_register_and_update_with_existing_ascend_quant(self, mock_quant_config, mock_adapt_patch):
-        mock_parser = MagicMock()
-        mock_action = MagicMock()
-        mock_action.choices = ["awq", ASCEND_QUANTIZATION_METHOD]
-        mock_parser._option_string_actions = {"--quantization": mock_action}
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--additional-config", type=json.loads, default={})
+        quant_action = parser.add_argument("--quantization", choices=["awq", ASCEND_QUANTIZATION_METHOD])
 
-        self.platform.pre_register_and_update(mock_parser)
+        self.platform.pre_register_and_update(parser)
 
         mock_adapt_patch.assert_called_once_with(is_global_patch=True)
-        self.assertEqual(len(mock_action.choices), 2)
+        assert isinstance(quant_action.choices, list)
+        self.assertEqual(len(quant_action.choices), 2)
 
     def test_apply_config_platform_defaults_sets_ascend_default_max(self):
         test_cases = [
@@ -2702,12 +2706,13 @@ class TestNPUPlatform(TestBase):
 
     def test_refresh_block_size_then_the_hook_keeps_the_physical_size(self):
         """The whole chain: default 16 settles to 32, the parent derives 4096, 32 survives."""
-        from vllm_ascend import utils as vllm_ascend_utils
         from vllm_ascend.attention.dsa_v1 import (
             AscendDSAC4Backend,
             AscendDSAC128Backend,
             AscendDSASWABackend,
         )
+
+        from vllm_ascend import utils as vllm_ascend_utils
 
         backends = [AscendDSASWABackend, AscendDSAC4Backend, AscendDSAC128Backend]
         vllm_config = TestNPUPlatform.mock_vllm_config()
@@ -2736,9 +2741,8 @@ class TestNPUPlatform(TestBase):
         platform._validate_parallel_config(vllm_config)
 
         # Exercise Pydantic construction, not just the patched Python method.
-        from vllm.config.parallel import ParallelConfig
-
         import vllm_ascend.patch.platform.patch_parallel_config  # noqa: F401
+        from vllm.config.parallel import ParallelConfig
 
         parallel = ParallelConfig(
             tensor_parallel_size=1,

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 import zmq
 
@@ -85,6 +86,15 @@ DEFERS_FINALIZE = "defer_finalize" in inspect.signature(ActiveKVConnector.post_f
 
 GET_META_MSG = b"get_meta_msg"
 DONE_SENDING_MSG = b"done_sending_msg"
+
+
+@pytest.fixture(autouse=True)
+def _baseline_qos_config():
+    """Baseline fixtures omit engine startup; dedicated QoS tests cover enabling it."""
+    with patch.dict(
+        MooncakeLayerwiseConnectorScheduler.__init__.__globals__, get_request_qos_policy=lambda *args: None
+    ):
+        yield
 
 
 def _make_layer_metadata(**overrides):
@@ -808,6 +818,7 @@ class MockVllmConfig:
         self.parallel_config = MagicMock()
         self.cache_config = MagicMock()
         self.kv_transfer_config = MagicMock()
+        self.kv_transfer_config.kv_connector_extra_config = {}
         self.speculative_config = None
         self.quant_config = None
         self.model_config.use_mla = True

@@ -76,6 +76,8 @@ def _parallel_groups(monkeypatch):
     # state even in legacy constructor tests, not only in the wire fixture.
     monkeypatch.setenv("ASCEND_TRANSFER_TIMEOUT", os.environ.get("ASCEND_TRANSFER_TIMEOUT", "30"))
     with (
+        # These baseline fixtures do not initialize an engine-level config.
+        patch.object(module, "get_request_qos_policy", return_value=None),
         patch.object(module, "get_pp_group", return_value=types.SimpleNamespace(rank_in_group=0, world_size=1)),
         patch.object(module, "get_tp_group", return_value=types.SimpleNamespace(rank_in_group=0, world_size=4)),
         patch.object(module, "get_tensor_model_parallel_world_size", return_value=4),
@@ -1809,6 +1811,7 @@ class MockVllmConfig:
         self.parallel_config = MagicMock()
         self.cache_config = MagicMock()
         self.kv_transfer_config = MagicMock()
+        self.kv_transfer_config.kv_connector_extra_config = {}
         self.scheduler_config = MagicMock(disable_hybrid_kv_cache_manager=True)
         self.speculative_config = None
         self.model_config.use_mla = False

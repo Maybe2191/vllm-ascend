@@ -818,6 +818,10 @@ class NPUPlatform(Platform):
         # (fused MC2 exclusivity + scheduler extension policies)
         # ascend_config is only used for verification, this object must NOT be modified here
         ascend_config = init_ascend_config(vllm_config)
+        if ascend_config.ai_qos.kv_transfer.enabled:
+            from vllm_ascend.patch.platform.patch_ai_qos_request import install_request_validation
+
+            install_request_validation()
         _validate_deepseek_v4_tp_config(vllm_config)
         _validate_direct_reload_config(vllm_config, ascend_config)
         _check_ascend_config(vllm_config, ascend_config)

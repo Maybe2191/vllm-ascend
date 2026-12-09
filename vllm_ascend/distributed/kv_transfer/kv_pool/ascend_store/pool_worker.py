@@ -28,6 +28,10 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.worker.mamba_utils import get_mamba_groups
+from vllm_ascend.distributed.utils import (
+    get_decode_context_model_parallel_rank,
+    get_decode_context_model_parallel_world_size,
+)
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
@@ -82,10 +86,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
     AscendStoreKVConnectorStats,
 )
-from vllm_ascend.distributed.utils import (
-    get_decode_context_model_parallel_rank,
-    get_decode_context_model_parallel_world_size,
-)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.qos import get_request_qos_policy
 
 SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
@@ -318,6 +319,8 @@ class BaseKVPoolWorker(ABC):
         self.peer_tp_size = tp_mismatch_info.peer_tp_size
         self.effective_tp_size = tp_mismatch_info.effective_tp_size
         self.tp_mismatch = tp_mismatch_info.enabled
+        if self.tp_mismatch and get_request_qos_policy(self.vllm_config) is not None:
+            raise ValueError("request KV QoS does not support Store TP mismatch")
         if self.tp_mismatch:
             if self.use_sparse:
                 raise ValueError(
@@ -1682,7 +1685,16 @@ class KVPoolWorker(BaseKVPoolWorker):
             )
             load_get_start = time.perf_counter()
             self._wait_for_block_zeroing_before_get()
-            ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            if request.kv_priority is None:
+                ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            else:
+                try:
+                    ret = self.m_store.get_request(
+                        request.req_id, request.kv_priority, key_list_c, addr_list_c, size_list_c
+                    )
+                except Exception:
+                    logger.exception("KV QoS GET failed for request %s", request.req_id)
+                    ret = None
             self._record_kv_connector_operation(
                 "load_get",
                 time.perf_counter() - load_get_start,

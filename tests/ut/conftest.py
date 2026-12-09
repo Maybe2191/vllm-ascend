@@ -308,6 +308,7 @@ def _clear_enable_sp_before_test():
 def _reset_stream_globals_before_test():
     """Avoid cross-test leakage from utils.current_stream() caching."""
     import vllm_ascend.ops.fused_moe.moe_utils as moe_utils_mod
+
     import vllm_ascend.utils as utils_mod
 
     utils_mod._CURRENT_STREAM = None
@@ -339,5 +340,11 @@ def _mock_ascend_store_deps(request):
         patch(f"{_pfx}.layerwise.pool_worker.get_attention_load_gate"),
         patch(f"{_pfx}.layerwise.pool_worker.reset_attention_gates", return_value=(MagicMock(), MagicMock())),
         patch(f"{_pfx}.layerwise.metadata.AttentionLoadGate", type("AttentionLoadGate", (), {})),
+        # Baseline Store tests have no initialized engine configuration. QoS
+        # config/routing is exercised separately in the kv_transfer contracts.
+        patch(f"{_pfx}.ascend_store_connector.get_request_qos_policy", return_value=None),
+        patch(f"{_pfx}.pool_scheduler.get_request_qos_policy", return_value=None),
+        patch(f"{_pfx}.pool_worker.get_request_qos_policy", return_value=None),
+        patch(f"{_pfx}.backend.mooncake_backend.get_request_qos_policy", return_value=None),
     ):
         yield
