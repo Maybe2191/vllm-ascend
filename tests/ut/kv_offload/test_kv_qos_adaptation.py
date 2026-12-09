@@ -25,13 +25,12 @@ from vllm_ascend.distributed.kv_transfer.qos_lifecycle import wait_remote_writes
 POLICY = dict(priority_to_qos={2: 2, 4: 4, 6: 6}, level_names=True)
 
 
-@pytest.mark.parametrize("contribute", [False, True])
-def test_setup_preserves_tenant_device_capacity_and_environment(contribute):
+def test_worker_setup_preserves_tenant_device_capacity_and_environment():
     obj = backend.MooncakeBackend.__new__(backend.MooncakeBackend)
     obj.qos_policy = KvQosPolicy.from_config(POLICY)
     obj.config = _make_mooncake_store_config(tenant_id="team-a")
     obj.device_id = 3
-    obj._contribute_memory = contribute
+    obj._contribute_memory = True
     factory = MagicMock()
     factory.return_value.default_segment = "host:5000"
     module: Any = ModuleType("vllm_ascend.distributed.kv_transfer.qos_store_pool")
@@ -53,8 +52,8 @@ def test_setup_preserves_tenant_device_capacity_and_environment(contribute):
     assert events == [("device", 3), "factory"]
     kw = factory.call_args.kwargs["setup_kwargs"]
     assert kw["tenant_id"] == "team-a"
-    assert kw["global_segment_size"] == (obj.config.global_segment_size if contribute else 0)
-    assert kw["local_buffer_size"] == (obj.config.local_buffer_size if contribute else 0)
+    assert kw["global_segment_size"] == obj.config.global_segment_size
+    assert kw["local_buffer_size"] == obj.config.local_buffer_size
     assert kw["rdma_devices"] == obj.config.device_name
     assert dict(os.environ) == before
 

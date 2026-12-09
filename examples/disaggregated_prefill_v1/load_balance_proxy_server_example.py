@@ -963,8 +963,9 @@ def build_prefill_request(req_data: dict) -> dict:
     }
     # Preserve the business label when rebuilding transport-control parameters.
     incoming = req_data.get("kv_transfer_params") or {}
-    if "kv_priority" in incoming:
-        payload["kv_transfer_params"]["kv_priority"] = incoming["kv_priority"]
+    for priority_key in ("kv_priority", "prefix_kv_load_priority"):
+        if priority_key in incoming:
+            payload["kv_transfer_params"][priority_key] = incoming[priority_key]
     payload["stream"] = False
     payload["max_tokens"] = 1
     payload["min_tokens"] = 1

@@ -14,7 +14,6 @@ from mooncake.store import ReplicateConfig  # type: ignore
 from vllm.config import ParallelConfig
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
-from vllm_ascend.distributed.parallel_state import get_global_rank
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
@@ -37,6 +36,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import get_sharded_mamba_group_ids
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.qos import get_request_qos_policy
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+from vllm_ascend.distributed.parallel_state import get_global_rank
 
 DEFAULT_GLOBAL_SEGMENT_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 1073741824  # 1.0 GiB
@@ -420,13 +420,14 @@ class MooncakeBackend(Backend):
         contribute_memory: bool = True,
         extra_config: dict[str, Any] | None = None,
     ):
-        self.qos_policy = get_request_qos_policy()
+        # Scheduler clients only query the master and have no KV data plane.
+        self.qos_policy = get_request_qos_policy() if contribute_memory else None
         self.qos_pool = None
         self.parallel_config = parallel_config
         self.config = MooncakeStoreConfig.load_from_env()
         if self.config.protocol != "ascend":
             raise NotImplementedError(f"MooncakeBackend does not support protocol {self.config.protocol!r}.")
-        if self.qos_policy is None:
+        if contribute_memory and self.qos_policy is None:
             _inject_store_qos(extra_config)
             _validate_store_qos()
         self.device_id = torch.npu.current_device()
@@ -474,8 +475,8 @@ class MooncakeBackend(Backend):
                 setup_kwargs={
                     "local_hostname": get_ip(),
                     "metadata_server": self.config.metadata_server,
-                    "global_segment_size": self.config.global_segment_size if self._contribute_memory else 0,
-                    "local_buffer_size": self.config.local_buffer_size if self._contribute_memory else 0,
+                    "global_segment_size": self.config.global_segment_size,
+                    "local_buffer_size": self.config.local_buffer_size,
                     "protocol": self.config.protocol,
                     "rdma_devices": self.config.device_name,
                     "master_server_addr": self.config.master_server_address,

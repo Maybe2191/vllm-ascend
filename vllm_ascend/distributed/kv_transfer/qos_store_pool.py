@@ -55,7 +55,7 @@ class QosStorePool:
             for q in values:
                 host = setup_kwargs["local_hostname"]
                 engine = initialize_engine(
-                    engine_factory, host, setup_kwargs.get("rdma_devices", ""), q, resource_config
+                    engine_factory, host, setup_kwargs.get("rdma_devices", ""), q, resource_config, for_store=True
                 )
                 store = store_factory()
                 segment = f"{host}:{engine.get_rpc_port()}"

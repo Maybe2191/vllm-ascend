@@ -3,6 +3,7 @@
 
 LEVEL_TO_QOS = {"low": 2, "medium": 4, "high": 6}
 LEGACY_KV_PRIORITY_TO_QOS = {0: 2, 3: 4, 7: 6}
+WEIGHT_TRANSFER_GROUP_NAME = "weight_transfer"
 
 
 def normalize_kv_priority(value):

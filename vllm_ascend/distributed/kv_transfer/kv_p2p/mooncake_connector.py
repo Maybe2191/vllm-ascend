@@ -56,10 +56,6 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.request import RequestStatus
-from vllm_ascend.distributed.utils import (
-    get_decode_context_model_parallel_rank,
-    get_decode_context_model_parallel_world_size,
-)
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, AscendSlidingWindowMLASpec
@@ -74,6 +70,10 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     tensor_storage_key,
     truncate_block_hashes_fallback,
     validate_register_region_count,
+)
+from vllm_ascend.distributed.utils import (
+    get_decode_context_model_parallel_rank,
+    get_decode_context_model_parallel_world_size,
 )
 from vllm_ascend.utils import (
     enable_custom_op,
@@ -617,8 +617,6 @@ class KVCacheRecvingThread(threading.Thread):
         """Add a new request to the queue for processing."""
         if remote_port_send_num is None:
             remote_port_send_num = {}
-        if self.qos_policy is not None:
-            self.qos_policy.select(kv_priority)
         trans_info = {
             "kv_priority": kv_priority,
             "request_id": request_id,
@@ -848,6 +846,11 @@ class KVCacheRecvingThread(threading.Thread):
         num_local_blocks = sum(len(group_block_ids) for group_block_ids in local_block_ids)
         if num_local_blocks == 0 and not has_replicate_k_blocks:
             return
+
+        if self.qos_policy is not None:
+            # Run inside _handle_request so a bad handoff follows the normal
+            # per-request failure path and still releases the remote KV.
+            self.qos_policy.select(req_meta.get("kv_priority"))
 
         # Check if we have the remote metadata cached.
         with self.remote_metadata_lock:
@@ -2106,8 +2109,13 @@ class MooncakeConnectorScheduler:
         for req_id, (req, block_ids, full_block_ids, num_external_tokens) in self._reqs_need_recv.items():
             if req.kv_transfer_params is None:
                 raise ValueError("P/D handoff lost kv_transfer_params")
-            if self.qos_policy is not None and "kv_priority" not in req.kv_transfer_params:
-                raise ValueError("P/D handoff lost kv_priority; patched P and proxy are required")
+            kv_priority = None
+            if self.qos_policy is not None:
+                try:
+                    kv_priority = self.qos_policy.resolve_handoff_priority(req.kv_transfer_params)
+                except ValueError as exc:
+                    logger.warning("Invalid P/D QoS handoff for request %s: %s", req_id, exc)
+                    # Keep the receive task so it can fail the read and notify P.
             # For the case where there are no remote blocks to pull
             # (block_ids is empty), we don't need to schedule
             # an async read on the worker side.
@@ -2117,7 +2125,7 @@ class MooncakeConnectorScheduler:
                 local_full_block_ids=full_block_ids,
                 num_external_tokens=num_external_tokens,
                 kv_transfer_params=req.kv_transfer_params,
-                kv_priority=self.qos_policy.request_priority(req) if self.qos_policy is not None else None,
+                kv_priority=kv_priority,
             )
 
         # Clear the list once workers start the transfers

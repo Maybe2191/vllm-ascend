@@ -13,3 +13,8 @@ entries:
       --additional-config. Legacy request priority labels 0, 3 and 7 are
       accepted as aliases for 2, 4 and 6, but both PD peers must use the same
       new lane mapping.
+  - category: bugfix
+    text: >-
+      Accept the existing TARS prefix_kv_load_priority field, isolate invalid
+      ordinary PD priority handoffs, preserve inherited Mooncake resource
+      settings and keep the Store scheduler on its RPC-only client.

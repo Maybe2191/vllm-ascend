@@ -35,6 +35,7 @@ def _npu_context():
             create=True,
         ),
         patch("torch.accelerator.current_device_index", return_value=0),
+        patch("vllm_ascend.distributed.weight_transfer.hccl_engine.get_hccl_qos_config", return_value={}),
     ):
         yield
 
@@ -98,10 +99,15 @@ def test_reinit_closes_previous_session_before_creating_next(_mock_device):
         assert engine.model_update_group is None
         return MagicMock()
 
-    with patch.object(HCCLWeightTransferEngine, "_stateless_init_process_group", side_effect=create_group) as init:
+    qos = {"hccl_sdma_qos": 4, "qos_service_level": 4, "qos_traffic_class": 128}
+    with (
+        patch.object(HCCLWeightTransferEngine, "_stateless_init_process_group", side_effect=create_group) as init,
+        patch("vllm_ascend.distributed.weight_transfer.hccl_engine.get_hccl_qos_config", return_value=qos) as read_qos,
+    ):
         engine.init_transfer_engine(init_info)
 
-    init.assert_called_once_with("127.0.0.1", 12345, 1, 2, device=0)
+    read_qos.assert_called_once_with("weight_transfer")
+    init.assert_called_once_with("127.0.0.1", 12345, 1, 2, device=0, qos_config=qos)
     assert engine.model_update_group is not old_group
 
 

@@ -10,6 +10,8 @@ import logging
 import time
 from dataclasses import dataclass, field
 
+from vllm_ascend.ai_qos import LEVEL_TO_QOS
+
 # vLLM configures the "vllm" logger, not Python's root logger. Ascend's
 # module namespace is a sibling, so getLogger(__name__) can discard INFO.
 # Inherit vLLM's handlers/level; do not change global logging configuration.
@@ -47,8 +49,8 @@ def QosPDWritePool(*args, **kwargs):
 def validate_policy(policy):
     # This extension uses the unified label contract on both peers. Reject a
     # legacy reversed mapping before creating engines or publishing metadata.
-    if policy is not None and policy.priority_to_qos != {0: 0, 3: 3, 7: 7}:
-        raise ValueError("layerwise QoS requires canonical low=0 medium=3 high=7 mapping")
+    if policy is not None and policy.priority_to_qos != {qos: qos for qos in LEVEL_TO_QOS.values()}:
+        raise ValueError(f"layerwise QoS requires the canonical mapping {LEVEL_TO_QOS}")
 
 
 def bind_request(policy, request):
@@ -72,7 +74,9 @@ def bind_request(policy, request):
         priority = params["kv_priority"]
         policy.select(priority)
     # Keep a private copy; don't mutate another consumer's input dictionary.
-    request.kv_transfer_params = dict(params, kv_priority=priority, layerwise_qos_version=1)
+    canonical = dict(params, kv_priority=priority, layerwise_qos_version=1)
+    canonical.pop("prefix_kv_load_priority", None)
+    request.kv_transfer_params = canonical
 
 
 def peer_ports(policy, agent):

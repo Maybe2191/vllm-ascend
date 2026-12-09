@@ -22,6 +22,7 @@ from torch.distributed import ProcessGroup, ReduceOp
 from vllm.distributed.utils import StatelessProcessGroup
 from vllm.logger import logger
 
+from vllm_ascend.ai_qos import WEIGHT_TRANSFER_GROUP_NAME
 from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import (
     HCCLLibrary,
     aclrtStream_t,
@@ -31,9 +32,7 @@ from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import (
     hcclRedOpTypeEnum,
     hcclUniqueId,
 )
-from vllm_ascend.utils import current_stream, get_hccl_qos_config
-
-WEIGHT_TRANSFER_GROUP_NAME = "weight_transfer"
+from vllm_ascend.utils import current_stream
 
 
 class PyHcclCommunicator:
@@ -42,6 +41,8 @@ class PyHcclCommunicator:
         group: ProcessGroup | StatelessProcessGroup,
         device: int | str | torch.device,
         library_path: str | None = None,
+        *,
+        qos_config: dict[str, int] | None = None,
     ):
         """
         Args:
@@ -51,6 +52,7 @@ class PyHcclCommunicator:
                 it will be bind to f"npu:{local_rank}".
             library_path: the path to the HCCL library. If None, it will
                 use the default library path.
+            qos_config: agreed HCCL options for the weight-transfer group.
         It is the caller's responsibility to make sure each communicator
         is bind to a unique device.
         """
@@ -120,7 +122,7 @@ class PyHcclCommunicator:
         # `torch.npu.device` is a context manager that changes the
         # current npu device to the specified one
         with torch.npu.device(device):
-            self.comm: hcclComm_t = self._init_hccl_comm()
+            self.comm: hcclComm_t = self._init_hccl_comm(qos_config)
 
             stream = current_stream()
             # A small all_reduce for warmup.
@@ -129,8 +131,7 @@ class PyHcclCommunicator:
             stream.synchronize()
             del data
 
-    def _init_hccl_comm(self) -> hcclComm_t:
-        qos_config = get_hccl_qos_config(WEIGHT_TRANSFER_GROUP_NAME)
+    def _init_hccl_comm(self, qos_config: dict[str, int] | None = None) -> hcclComm_t:
         if not qos_config:
             return self.hccl.hcclCommInitRank(self.world_size, self.unique_id, self.rank)
 

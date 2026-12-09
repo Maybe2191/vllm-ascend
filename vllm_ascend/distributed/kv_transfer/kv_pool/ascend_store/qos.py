@@ -77,15 +77,31 @@ class KvQosPolicy:
             raise ValueError(f"unmapped KV priority: {priority!r}")
         return self.priority_to_qos[priority]
 
-    def resolve_priority(self, params):
-        if params is not None and not isinstance(params, dict):
-            raise ValueError("kv_transfer_params must be an object")
-        supplied = (params or {}).get("kv_priority", self.default_priority)
-        priority = supplied if self.request_priority_enabled else self.default_priority
+    def _normalize_priority(self, priority: Any) -> int:
         if self.level_names:
             priority = normalize_kv_priority(priority)
         self.select(priority)
         return priority
+
+    def resolve_priority(self, params):
+        if params is not None and not isinstance(params, dict):
+            raise ValueError("kv_transfer_params must be an object")
+        params = params or {}
+        if "kv_priority" in params and "prefix_kv_load_priority" in params:
+            priority = self._normalize_priority(params["kv_priority"])
+            if priority != self._normalize_priority(params["prefix_kv_load_priority"]):
+                raise ValueError("kv_priority and prefix_kv_load_priority must specify the same priority")
+            return priority if self.request_priority_enabled else self.default_priority
+        if not self.request_priority_enabled:
+            return self.default_priority
+        supplied = params.get("kv_priority", params.get("prefix_kv_load_priority", self.default_priority))
+        return self._normalize_priority(supplied)
+
+    def resolve_handoff_priority(self, params: dict[str, Any]) -> int:
+        """P/D peers must send the canonical integer, even in fixed-priority mode."""
+        priority = params.get("kv_priority")
+        self.select(priority)
+        return priority if self.request_priority_enabled else self.default_priority
 
     def request_priority(self, request):
         params = request.kv_transfer_params
@@ -95,7 +111,7 @@ class KvQosPolicy:
             logging.getLogger(__name__).info(
                 "KV_QOS_MAP request=%s supplied=%r priority=%d lane_qos=%d request_priority=%s",
                 getattr(request, "request_id", "input-validation"),
-                (params or {}).get("kv_priority", "omitted"),
+                (params or {}).get("kv_priority", (params or {}).get("prefix_kv_load_priority", "omitted")),
                 priority,
                 qos,
                 self.request_priority_enabled,

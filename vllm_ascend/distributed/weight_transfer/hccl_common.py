@@ -56,6 +56,8 @@ def stateless_init_process_group(
     rank: int,
     world_size: int,
     device: int,
+    *,
+    qos_config: dict[str, int] | None = None,
 ) -> "PyHcclCommunicator":
     """Create an HCCL communicator without touching torch's default group."""
     from vllm.distributed.utils import StatelessProcessGroup
@@ -68,7 +70,16 @@ def stateless_init_process_group(
         rank=rank,
         world_size=world_size,
     )
-    communicator = PyHcclCommunicator(pg, device=device)
+    # The trainer has no AscendConfig. Workers supply their options, including
+    # an empty dict when QoS is disabled, so every rank chooses the same API.
+    agreed_config = None
+    for config in pg.all_gather_obj(qos_config):
+        if config is None:
+            continue
+        if agreed_config is not None and config != agreed_config:
+            raise ValueError("HCCL weight-transfer QoS config differs across inference workers")
+        agreed_config = config
+    communicator = PyHcclCommunicator(pg, device=device, qos_config=agreed_config)
     if not communicator.available or communicator.disabled:
         raise RuntimeError(
             "HCCL weight-transfer communicator is unavailable or disabled; "

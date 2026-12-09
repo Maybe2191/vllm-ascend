@@ -28,6 +28,7 @@ from vllm.distributed.weight_transfer.nccl_engine import (
     NCCLWeightTransferUpdateInfo,
 )
 
+from vllm_ascend.ai_qos import WEIGHT_TRANSFER_GROUP_NAME
 from vllm_ascend.distributed.weight_transfer import hccl_common
 from vllm_ascend.distributed.weight_transfer.hccl_common import (
     HCCLWeightTransferInitInfo,
@@ -39,6 +40,7 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     packed_broadcast_consumer,
     packed_broadcast_producer,
 )
+from vllm_ascend.utils import get_hccl_qos_config
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
@@ -116,6 +118,7 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
                 rank,
                 init_info.world_size,
                 device=torch.accelerator.current_device_index(),
+                qos_config=get_hccl_qos_config(WEIGHT_TRANSFER_GROUP_NAME),
             )
             self.model_update_group = group
 

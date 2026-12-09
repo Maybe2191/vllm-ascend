@@ -7,7 +7,6 @@ Requests never enter this scope. Unrelated native engine initialization must not
 run concurrently with QoS pool construction in the same worker.
 """
 
-import copy
 import json
 import os
 import tempfile
@@ -46,19 +45,65 @@ def _config_directory() -> tempfile.TemporaryDirectory[str]:
     return tempfile.TemporaryDirectory(prefix="vllm-ascend-qos-")
 
 
-def _derive_config(original: Any, resource: Mapping[str, Any]) -> dict[str, Any]:
-    if not isinstance(original, dict):
+def _load_tent_config(source: str | None) -> dict[str, Any]:
+    if not source:
+        return {}
+    # Mooncake accepts a file path or an inline JSON object in MC_TENT_CONF.
+    config = json.loads(source if source.lstrip().startswith("{") else Path(source).read_text())
+    if not isinstance(config, dict):
         raise ValueError("TENT configuration must be an object")
-    result = copy.deepcopy(original)
-    result.pop(RESOURCE_CONFIG_KEY, None)
-    transports = result.setdefault("transports", {})
+    return config
+
+
+def _apply_lane_resource(
+    config: dict[str, Any],
+    resource_env: str | None,
+    overrides: Mapping[str, Any] | None,
+    qos: int,
+    *,
+    for_store: bool,
+) -> str:
+    transports = config.setdefault("transports", {})
     if not isinstance(transports, dict):
         raise ValueError("TENT transports must be an object")
     direct = transports.setdefault("ascend_direct", {})
     if not isinstance(direct, dict):
         raise ValueError("TENT ascend_direct must be an object")
-    direct["global_resource_config"] = json.dumps(resource, separators=(",", ":"))
-    return result
+    # Match the native lookup: nested TENT string, flat TENT string, then
+    # ASCEND_GLOBAL_RESOURCE_CONFIG. An empty TENT string falls back to env.
+    flattened = config.pop(RESOURCE_CONFIG_KEY, None)
+    raw_resource = direct.get("global_resource_config")
+    if not isinstance(raw_resource, str):
+        raw_resource = flattened if isinstance(flattened, str) else None
+    resource = json.loads(raw_resource or resource_env or "{}")
+    if not isinstance(resource, dict):
+        raise ValueError("global resource config must be a JSON object")
+    if "store" in resource:
+        store_resource = resource.pop("store")
+        if for_store:
+            if not isinstance(store_resource, dict):
+                raise ValueError("global resource config 'store' must be a JSON object")
+            resource = store_resource
+    # Existing deployments also use nested resource fields. Merge them into
+    # the flat form so the lane has one unambiguous value for each field.
+    if "comm_resource_config" in resource:
+        legacy = resource.pop("comm_resource_config")
+        if not isinstance(legacy, dict):
+            raise ValueError("comm_resource_config must be a JSON object")
+        for name, value in legacy.items():
+            resource.setdefault(f"comm_resource_config.{name}", value)
+    if overrides is not None:
+        resource.update(overrides)
+    if for_store:
+        fabric_mem = direct.get("fabric_mem")
+        if type(fabric_mem) is not bool:
+            fabric_mem = config.get("transports/ascend_direct/fabric_mem")
+        if fabric_mem is True or any(key == "fabric_memory" or key.startswith("fabric_memory.") for key in resource):
+            raise ValueError("Store QoS lanes require direct memory transfer without fabric memory")
+    resource["comm_resource_config.qos"] = qos
+    serialized = json.dumps(resource, separators=(",", ":"))
+    direct["global_resource_config"] = serialized
+    return serialized
 
 
 def initialize_engine(
@@ -67,6 +112,8 @@ def initialize_engine(
     device_name: str,
     qos: int,
     resource_config: Mapping[str, Any] | None = None,
+    *,
+    for_store: bool = False,
 ) -> TransferEngine:
     """Create one lane using upstream initialize(host, metadata, protocol, device)."""
     if type(qos) is not int or not 0 <= qos <= 7:
@@ -75,18 +122,13 @@ def initialize_engine(
     tent_env = envs.MOONCAKE_TENT_CONFIG_ENV
     with INIT_LOCK:
         previous = {name: os.environ.get(name) for name in (resource_env, tent_env)}
-        base = json.loads(previous[resource_env] or "{}") if resource_config is None else dict(resource_config)
-        if not isinstance(base, dict) or "store" in base or "comm_resource_config" in base:
-            raise ValueError("resource_config requires literal flat comm_resource_config.* keys")
-        resource = dict(base, **{"comm_resource_config.qos": qos})
-        original_path = previous[tent_env]
-        original = json.loads(Path(original_path).read_text()) if original_path else {}
-        derived = _derive_config(original, resource)
+        derived = _load_tent_config(previous[tent_env])
+        resource = _apply_lane_resource(derived, previous[resource_env], resource_config, qos, for_store=for_store)
         fd, name = tempfile.mkstemp(prefix=f"tent-q{qos}-", suffix=".json", dir=_config_directory().name)
         with os.fdopen(fd, "w") as stream:
             json.dump(derived, stream)
         try:
-            os.environ[resource_env] = json.dumps(resource, separators=(",", ":"))
+            os.environ[resource_env] = resource
             os.environ[tent_env] = name
             engine = factory()
             rc = engine.initialize(host, "P2PHANDSHAKE", "ascend", device_name or "")

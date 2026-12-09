@@ -2,11 +2,12 @@
 """0.34.0 integration contracts using actual methods and CPU dependency fixtures."""
 
 import logging
+import sys
 import time
 import unittest
-from types import MethodType
+from types import MethodType, ModuleType
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import test_kv_qos_ascend_config_contract as config_fixture
 from test_kv_qos_main_contract import BASE, ROOT, load, method
@@ -17,6 +18,56 @@ STORE = BASE / "kv_pool/ascend_store"
 
 class ReleaseContracts(unittest.TestCase):
     setUp = config_fixture.AscendQosConfigContract.setUp
+
+    def test_weight_transfer_trainer_inherits_worker_options_and_rejects_mismatch(self):
+        common = ROOT / "vllm_ascend/distributed/weight_transfer/hccl_common.py"
+        create = function(common, "stateless_init_process_group", {})
+        trainer = function(
+            common,
+            "trainer_init",
+            {"stateless_init_process_group": create, "torch": NS(accelerator=NS(current_device_index=lambda: 0))},
+        )
+        pg = Mock()
+        rendezvous = ModuleType("vllm.distributed.utils")
+        rendezvous.StatelessProcessGroup = NS(create=Mock(return_value=pg))
+        native = ModuleType("vllm_ascend.distributed.device_communicators.pyhccl")
+        native.PyHcclCommunicator = Mock(return_value=NS(available=True, disabled=False))
+        options = {"hccl_sdma_qos": 4, "qos_service_level": 4, "qos_traffic_class": 128}
+        with (
+            patch.dict(sys.modules, {rendezvous.__name__: rendezvous, native.__name__: native}),
+            patch.object(self.config, "get_ascend_config", side_effect=RuntimeError("trainer has no AscendConfig")),
+        ):
+            for config in ({}, options):
+                pg.all_gather_obj.return_value = [None, config, config]
+                trainer(dict(master_address="host", master_port=1234, world_size=3))
+                pg.all_gather_obj.assert_called_with(None)
+                native.PyHcclCommunicator.assert_called_with(pg, device=0, qos_config=config)
+                create("host", 1234, 1, 3, 1, qos_config=config)
+                pg.all_gather_obj.assert_called_with(config)
+                native.PyHcclCommunicator.assert_called_with(pg, device=1, qos_config=config)
+            native.PyHcclCommunicator.reset_mock()
+            pg.all_gather_obj.return_value = [None, {}, options]
+            with self.assertRaisesRegex(ValueError, "differs across inference workers"):
+                trainer(dict(master_address="host", master_port=1234, world_size=3))
+            native.PyHcclCommunicator.assert_not_called()
+
+    def test_native_weight_init_chooses_legacy_or_configured_hccl(self):
+        init = method(
+            ROOT / "vllm_ascend/distributed/device_communicators/pyhccl.py",
+            "PyHcclCommunicator",
+            "_init_hccl_comm",
+            {"WEIGHT_TRANSFER_GROUP_NAME": "weight_transfer"},
+        )
+        library = Mock()
+        comm = NS(hccl=library, world_size=2, rank=0, unique_id=object())
+        init(comm)
+        init(comm, {})
+        library.hcclCommInitRank.assert_called_with(2, comm.unique_id, 0)
+        self.assertEqual(library.hcclCommInitRank.call_count, 2)
+        library.hcclCommInitRankWithQos.assert_not_called()
+        options = {"hccl_sdma_qos": 4}
+        init(comm, options)
+        library.hcclCommInitRankWithQos.assert_called_once_with(2, comm.unique_id, 0, options, "weight_transfer")
 
     def test_typed_buffer_registration_and_host_rejection(self):
         buffers = load(STORE / "buffer.py", "_qos_v034_buffers")

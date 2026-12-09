@@ -6,3 +6,8 @@ entries:
       ai_qos.collective_communication object of --additional-config.
       Default and per-domain low, medium and high priorities map to QoS
       2, 4 and 6 and can coexist with request-level KV priority.
+  - category: bugfix
+    text: >-
+      Resolve weight-transfer communication QoS on the inference workers and
+      share the agreed configuration with standalone trainers during rendezvous.
+      Trainers and inference workers must use the same revision.

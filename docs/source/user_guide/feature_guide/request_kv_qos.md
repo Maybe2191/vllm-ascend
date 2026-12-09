@@ -19,10 +19,10 @@ JSON object. Python callers use `additional_config={"ai_qos": ...}`. The former
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` within an explicit `kv_transfer` section | Enable KV priority lanes. Omitting `ai_qos.kv_transfer` keeps existing behavior. |
-| `request_priority` | `false` | Honor each request's `kv_priority`; otherwise use the configured default for every request. |
+| `request_priority` | `false` | Honor each request's `kv_priority` or TARS `prefix_kv_load_priority`. When disabled, use the configured default. |
 | `default_priority` | `low` | Priority for requests without a priority, or all requests in fixed-priority mode. |
 | `log` | `false` | Emit request-to-priority mapping logs; disabling logs does not disable QoS. |
-| `resource_config` | `null` | Optional flat `comm_resource_config.*` fields shared by KV lanes. QoS itself is selected by the priority. |
+| `resource_config` | `null` | Optional flat `comm_resource_config.*` overrides for inherited Mooncake settings. QoS is selected by the priority. |
 
 Levels `low`, `medium`, and `high` map to channel QoS values `2`, `4`, and `6`.
 Labels are case-insensitive; canonical numeric values `2`, `4`, and `6` are
@@ -63,6 +63,10 @@ KV and collective QoS can be enabled together:
 
 Collective QoS retains its hardware/backend support restrictions. Matching
 priority numbers alone do not establish identical arbitration across HIXL and HCCL.
+For HCCL weight transfer, all inference workers must resolve the same
+`weight_transfer` options. The trainer receives those options during TCP
+rendezvous and can run without an inference configuration. Deploy this revision
+on both the trainer and inference workers so they use the same rendezvous protocol.
 
 For request-priority mode, add the following field to a Completion or Chat
 Completion request:
@@ -71,9 +75,16 @@ Completion request:
 {"kv_transfer_params": {"kv_priority": "high"}}
 ```
 
-The existing PD example proxies preserve this metadata in the P-to-D handoff.
-Invalid priorities are rejected before scheduling. In fixed-priority mode,
-the default takes precedence over a supplied priority.
+TARS callers can send `prefix_kv_load_priority` with their existing values
+`2`, `4`, or `6`. If both fields are present, they must resolve to the same
+priority. The example proxies forward these fields to the receiving service,
+and peer handoffs carry the resolved integer `kv_priority`. Invalid request
+labels are rejected before scheduling. Fixed-priority mode uses the configured
+default after checking consistency when both fields are present.
+
+If an ordinary PD handoff lacks a canonical priority and needs a remote read,
+that request follows the configured KV load failure policy. The worker still
+notifies P to release the remote blocks.
 
 ## Supported transfer paths
 
@@ -98,6 +109,14 @@ remain available for the worker lifetime. Initialize other native engines before
 or after this scope, not concurrently in another thread. Requests only select
 existing lanes; they do not mutate environment variables. Store lanes share the
 original key space, and only the default lane contributes Store capacity.
+The Store scheduler uses an RPC-only client for lookups.
+
+Each lane inherits the effective Mooncake settings from the
+`transports/ascend_direct/global_resource_config` entry in `MC_TENT_CONF`
+when it supplies a value, or from `ASCEND_GLOBAL_RESOURCE_CONFIG`. In a
+resource object with a `store` subtree, Store uses that subtree and PD uses the
+top-level fields. The optional `ai_qos.kv_transfer.resource_config` overrides
+individual inherited fields before the lane's QoS is set.
 
 The A5 regression used a locally built Mooncake candidate based on
 `07e658f0db89576fd95f6c610df53c20a0bc25cd` with CANN 9.1.0. Results apply to

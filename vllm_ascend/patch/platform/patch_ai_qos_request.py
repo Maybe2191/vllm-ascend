@@ -30,7 +30,10 @@ def install_request_validation():
                 # policy construction and original processing stay unchanged.
                 parameter = "kv_transfer_params"
                 if isinstance(request_params, dict):
-                    parameter += ".kv_priority"
+                    if "prefix_kv_load_priority" in request_params and "kv_priority" not in request_params:
+                        parameter += ".prefix_kv_load_priority"
+                    else:
+                        parameter += ".kv_priority"
                 raise VLLMValidationError(str(exc), parameter=parameter) from exc
         return original(self, params, supported_tasks)
 

@@ -729,6 +729,33 @@ class TestMooncakeBackendSetup(unittest.TestCase):
                 self.assertEqual(setup_kwargs["global_segment_size"], 0)
                 self.assertEqual(setup_kwargs["local_buffer_size"], 0)
 
+    def test_scheduler_factory_keeps_rpc_only_when_request_qos_is_enabled(self):
+        store = MagicMock()
+        store.setup.return_value = 0
+        config = _make_mooncake_store_config(tenant_id="tenant-a")
+        parallel = MagicMock()
+        with (
+            patch.object(mooncake_module, "get_request_qos_policy", return_value=MagicMock()) as read_policy,
+            patch.object(mooncake_module, "set_scheduler_device") as set_device,
+            patch.object(mooncake_module, "get_ip", return_value="host"),
+            patch.object(mooncake_module, "global_te") as shared_engine,
+            patch.object(MooncakeStoreConfig, "load_from_env", return_value=config),
+            patch.object(sys.modules["mooncake.store"], "MooncakeDistributedStore", return_value=store, create=True),
+        ):
+            scheduler = MooncakeBackend.create_scheduler_client(parallel)
+
+        set_device.assert_called_once_with(parallel)
+        read_policy.assert_not_called()
+        shared_engine.get_transfer_engine.assert_not_called()
+        self.assertIs(scheduler.store, store)
+        self.assertIsNone(scheduler.qos_pool)
+        store.setup.assert_called_once()
+        kwargs = store.setup.call_args.kwargs
+        self.assertEqual(kwargs["protocol"], "rpc_only")
+        self.assertEqual(kwargs["tenant_id"], "tenant-a")
+        self.assertEqual((kwargs["global_segment_size"], kwargs["local_buffer_size"]), (0, 0))
+        self.assertNotIn("engine", kwargs)
+
     def test_scheduler_client_skips_ssd_offload(self):
         for use_fabric_mem, use_store_independent_te in ((False, False), (True, False), (False, True)):
             with (

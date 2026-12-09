@@ -262,6 +262,73 @@ class MainContracts(unittest.TestCase):
                     fn(obj, NS())
             metadata.add_new_req.assert_not_called()
 
+    def test_bad_pd_priority_only_fails_its_read_and_releases_remote_cache(self):
+        path = BASE / "kv_p2p/mooncake_connector.py"
+        meta = NS(add_new_req=Mock())
+        logger = Mock()
+        build = method(
+            path,
+            "MooncakeConnectorScheduler",
+            "build_connector_meta",
+            {"MooncakeConnectorMetadata": Mock(return_value=meta), "logger": logger},
+        )
+        local = ([1],)
+        scheduler = NS(
+            qos_policy=self.sender.qos_policy,
+            _reqs_need_recv={
+                req_id: (NS(kv_transfer_params=params), local, local, 1)
+                for req_id, params in (
+                    ("missing", {"prefix_kv_load_priority": 4}),
+                    ("stale", {"kv_priority": 3}),
+                    ("valid", {"kv_priority": 6}),
+                )
+            },
+            _reqs_need_send={},
+            _reqs_in_batch=set(),
+        )
+        self.assertIs(build(scheduler, NS()), meta)
+        self.assertEqual(
+            [(call.kwargs["request_id"], call.kwargs["kv_priority"]) for call in meta.add_new_req.call_args_list],
+            [("missing", None), ("stale", None), ("valid", 6)],
+        )
+        self.assertFalse(scheduler._reqs_need_recv)
+
+        recv = NS(
+            qos_policy=self.sender.qos_policy,
+            request_queue=queue.Queue(),
+            remote_metadata_lock=threading.Lock(),
+            kv_caches_base_addr={},
+            _get_remote_metadata=Mock(side_effect=AssertionError("unexpected remote lookup")),
+            _is_failed_recv_request=Mock(return_value=False),
+            _mark_failed_recv_request=Mock(),
+            _mark_request_task_done=Mock(return_value=True),
+            _reformat_pending_kv_caches=Mock(),
+            pending_reformat_lock=threading.Lock(),
+            pending_reformat={},
+            task_tracker=Mock(),
+            proc_not_transfer_request_lock=threading.Lock(),
+            proc_not_transfer_request={},
+            _send_done_signal_to_free_remote_port=Mock(),
+            _send_done_recv_signal=Mock(),
+        )
+        add = method(path, "KVCacheRecvingThread", "add_request", {"logger": logger})
+        transfer = method(path, "KVCacheRecvingThread", "_transfer_kv_cache_all_groups", {})
+        recv._transfer_kv_cache_all_groups = lambda req: transfer(recv, req)
+        handle = method(path, "KVCacheRecvingThread", "_handle_request", {"logger": logger})
+        add(recv, "missing", "p-missing", local, ([2],), [], "p", "peer", 6000, all_task_done=True)
+        handle(recv, recv.request_queue.get_nowait())
+        recv._mark_failed_recv_request.assert_called_once_with("missing", local)
+        recv._send_done_recv_signal.assert_called_once_with("p-missing", "peer", 6000, {})
+        recv.task_tracker.update_done_task_count.assert_called_once_with("missing")
+
+        recv._mark_failed_recv_request.reset_mock()
+        add(recv, "cache-hit", "p-hit", ([],), ([],), [], "p", "peer", 6000, all_task_done=True, awaiting_kvs=False)
+        handle(recv, recv.request_queue.get_nowait())
+        recv._mark_failed_recv_request.assert_not_called()
+        recv._send_done_recv_signal.assert_called_with("p-hit", "peer", 6000, {})
+        recv._get_remote_metadata.assert_not_called()
+        self.assertEqual(recv.request_queue.unfinished_tasks, 0)
+
     def test_store_uninitialized_qos_rejected_before_transfer(self):
         fn = method(
             BASE / "kv_pool/ascend_store/backend/mooncake_backend.py",

@@ -334,31 +334,72 @@ class LaneContracts(unittest.TestCase):
         self.assertTrue(all(e.path.is_file() for e in self.engines))
 
     def test_existing_tent_preserved_and_only_resource_overridden(self):
+        inherited = {
+            "comm_resource_config": {"service_level": 2, "protocol_desc": ["ub_ctp:device"], "qos": 6},
+        }
         original: dict[str, Any] = {
             "metadata": {"type": "handshake"},
-            "transports": {"tcp": {"enabled": True}, "ascend_direct": {"other": 9, "global_resource_config": "old"}},
-            INIT.RESOURCE_CONFIG_KEY: "old-flat",
+            "transports": {
+                "tcp": {"enabled": True},
+                "ascend_direct": {"other": 9, "global_resource_config": json.dumps(inherited)},
+            },
+            INIT.RESOURCE_CONFIG_KEY: '{"comm_resource_config.service_level": 5}',
         }
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "original.json"
             before = json.dumps(original)
             path.write_text(before)
             os.environ[ENVS.MOONCAKE_TENT_CONFIG_ENV] = str(path)
+            os.environ[ENVS.MOONCAKE_ASCEND_RESOURCE_ENV] = '{"comm_resource_config.traffic_class": 64}'
             env = dict(os.environ)
-            resource = {"comm_resource_config.service_level": 1, "comm_resource_config.qos": 7}
+            resource = {"comm_resource_config.service_level": 1}
             saved = copy.deepcopy(resource)
             pool = PD.QosPDPool("host", "", [0, 3], 0, resource, self.engine)
             self.addCleanup(pool.close)
             self.assertEqual(dict(os.environ), env)
             self.assertEqual(path.read_text(), before)
             self.assertEqual(resource, saved)
-            for engine in self.engines:
+            for qos, engine in zip((0, 3), self.engines):
+                self.assertEqual(
+                    engine.config,
+                    {
+                        "comm_resource_config.service_level": 1,
+                        "comm_resource_config.protocol_desc": ["ub_ctp:device"],
+                        "comm_resource_config.qos": qos,
+                    },
+                )
                 expected = copy.deepcopy(original)
                 expected.pop(INIT.RESOURCE_CONFIG_KEY)
                 expected["transports"]["ascend_direct"]["global_resource_config"] = json.dumps(
                     engine.config, separators=(",", ":")
                 )
                 self.assertEqual(engine.tent, expected)
+
+    def test_scoped_store_config_is_used_only_by_store(self):
+        resources = {
+            "comm_resource_config.service_level": 2,
+            "store": {"comm_resource_config": {"service_level": 4, "traffic_class": 128}},
+        }
+        raw = json.dumps(resources)
+        os.environ[ENVS.MOONCAKE_ASCEND_RESOURCE_ENV] = raw
+        for tent in ("", json.dumps({INIT.RESOURCE_CONFIG_KEY: raw})):
+            with self.subTest(tent=tent):
+                if tent:
+                    os.environ[ENVS.MOONCAKE_ASCEND_RESOURCE_ENV] = '{"comm_resource_config.service_level": 7}'
+                os.environ[ENVS.MOONCAKE_TENT_CONFIG_ENV] = tent
+                self.engines.clear()
+                before = dict(os.environ)
+                self.pool(store=True).close()
+                self.pool().close()
+                self.assertEqual(dict(os.environ), before)
+                for engine in self.engines[:3]:
+                    self.assertEqual(engine.config["comm_resource_config.service_level"], 4)
+                    self.assertEqual(engine.config["comm_resource_config.traffic_class"], 128)
+                    self.assertNotIn("store", engine.config)
+                for engine in self.engines[3:]:
+                    self.assertEqual(engine.config["comm_resource_config.service_level"], 2)
+                    self.assertNotIn("comm_resource_config.traffic_class", engine.config)
+                    self.assertNotIn("store", engine.config)
 
     def test_environment_restored_for_absent_empty_and_present_values(self):
         for previous in (None, "", "{}"):
@@ -395,7 +436,7 @@ class LaneContracts(unittest.TestCase):
             self.assertEqual(dict(os.environ), before)
 
     def test_invalid_configuration_fails_before_native_construction(self):
-        for resource in ("[]", "null", "broken", '{"store": {}}', '{"comm_resource_config": {}}'):
+        for resource in ("[]", "null", "broken", '{"comm_resource_config": []}'):
             with self.subTest(resource=resource):
                 os.environ[ENVS.MOONCAKE_ASCEND_RESOURCE_ENV] = resource
                 before = dict(os.environ)
@@ -403,6 +444,7 @@ class LaneContracts(unittest.TestCase):
                     PD.QosPDPool("host", "", [0], 0, engine_factory=self.engine)
                 self.assertEqual(self.engines, [])
                 self.assertEqual(dict(os.environ), before)
+
         os.environ.pop(ENVS.MOONCAKE_ASCEND_RESOURCE_ENV)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "invalid.json"
@@ -413,6 +455,14 @@ class LaneContracts(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     PD.QosPDPool("host", "", [0], 0, engine_factory=self.engine)
                 self.assertEqual(self.engines, [])
+
+    def test_store_rejects_unsupported_fabric_memory_in_inherited_resources(self):
+        os.environ[ENVS.MOONCAKE_ASCEND_RESOURCE_ENV] = '{"store":{"fabric_memory":{}}}'
+        before = dict(os.environ)
+        with self.assertRaisesRegex(ValueError, "without fabric memory"):
+            self.pool(store=True)
+        self.assertFalse(self.engines)
+        self.assertEqual(dict(os.environ), before)
 
     def test_pd_and_store_construction_share_one_environment_lock(self):
         entered, release, store_started, store_factory_entered = [threading.Event() for _ in range(4)]

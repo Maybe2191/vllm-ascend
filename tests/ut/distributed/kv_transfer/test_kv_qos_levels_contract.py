@@ -55,6 +55,42 @@ class LevelContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             policy.resolve_priority("invalid object")
 
+    def test_tars_priority_alias_and_conflicts(self):
+        policy = self.policy_for()
+        for supplied, expected in ((2, 2), (4, 4), (6, 6), (3, 4)):
+            with self.subTest(supplied=supplied):
+                self.assertEqual(policy.resolve_priority({"prefix_kv_load_priority": supplied}), expected)
+        self.assertEqual(policy.resolve_priority({"kv_priority": "medium", "prefix_kv_load_priority": 4}), 4)
+        with self.assertRaisesRegex(ValueError, "must specify the same priority"):
+            policy.resolve_priority({"kv_priority": "high", "prefix_kv_load_priority": 4})
+        fixed = self.policy.KvQosPolicy.from_ascend_config(self.config.KvTransferQosConfig())
+        self.assertEqual(fixed.resolve_priority({"prefix_kv_load_priority": 4}), 2)
+        with self.assertRaisesRegex(ValueError, "must specify the same priority"):
+            fixed.resolve_priority({"kv_priority": "high", "prefix_kv_load_priority": 4})
+
+    def test_typed_layerwise_policy_uses_canonical_peer_values(self):
+        layer = load("_qos_layerwise_levels", ROOT / "vllm_ascend/distributed/kv_transfer/kv_p2p/layerwise_qos.py")
+        for policy, expected in (
+            (self.policy_for(), 4),
+            (self.policy.KvQosPolicy.from_ascend_config(self.config.KvTransferQosConfig()), 2),
+        ):
+            layer.validate_policy(policy)
+            supplied = {"do_remote_prefill": True, "prefix_kv_load_priority": 4}
+            decode = NS(kv_transfer_params=supplied)
+            layer.bind_request(policy, decode)
+            layer.bind_request(policy, decode)
+            self.assertEqual(
+                decode.kv_transfer_params, dict(do_remote_prefill=True, kv_priority=expected, layerwise_qos_version=1)
+            )
+            self.assertIn("prefix_kv_load_priority", supplied)
+            prefill = NS(
+                kv_transfer_params=dict(
+                    do_remote_decode=True, kv_priority=decode.kv_transfer_params["kv_priority"], layerwise_qos_version=1
+                )
+            )
+            layer.bind_request(policy, prefill)
+            self.assertEqual(prefill.kv_transfer_params["kv_priority"], expected)
+
     def test_logs_report_actual_lane(self):
         policy = self.policy_for(log=True)
         with self.assertLogs(policy.__class__.__module__, level="INFO") as recorded:

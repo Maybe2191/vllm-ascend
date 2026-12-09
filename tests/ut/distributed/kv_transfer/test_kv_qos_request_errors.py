@@ -144,6 +144,7 @@ class RequestErrors(unittest.TestCase):
             STREAM_FINISHED=object(),
             VLLMClientError=self.errors.VLLMClientError,
             GracefulHTTPError=self.errors.GracefulHTTPError,
+            GenerationError=self.errors.GenerationError,
             EngineDeadError=self.engine_errors.EngineDeadError,
             EngineGenerateError=self.engine_errors.EngineGenerateError,
         )
@@ -189,6 +190,19 @@ class RequestErrors(unittest.TestCase):
                 asyncio.run(self.consume(value))
             self.assertEqual(self.response(caught.exception).error.param, "kv_transfer_params")
         self.assertEqual(self.submitted, [])
+
+    def test_tars_alias_validation_returns_client_error(self):
+        for params, field in (
+            ({"prefix_kv_load_priority": True}, "prefix_kv_load_priority"),
+            ({"kv_priority": "low", "prefix_kv_load_priority": 4}, "kv_priority"),
+        ):
+            with self.subTest(params=params), self.assertRaises(self.errors.VLLMValidationError) as caught:
+                asyncio.run(self.consume(params))
+            error = self.response(caught.exception)
+            self.assertEqual(error.error.code, 400)
+            self.assertEqual(error.error.param, f"kv_transfer_params.{field}")
+        self.assertFalse(self.submitted)
+        self.assertEqual(len(asyncio.run(self.consume({"prefix_kv_load_priority": 4}, "tars"))), 1)
 
     def test_valid_inputs_forward_unchanged(self):
         for value in (
