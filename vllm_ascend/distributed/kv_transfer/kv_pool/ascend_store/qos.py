@@ -119,6 +119,16 @@ class KvQosPolicy:
         return priority
 
 
+def copy_qos_flags(qos: int) -> int:
+    """Encode a request tier into MemCache copy flags.
+
+    bit16 marks an explicit tier. bits 17-19 hold 2, 4 or 6.
+    """
+    if qos not in (2, 4, 6):
+        raise ValueError(f"request qos must be 2, 4 or 6, got {qos}")
+    return (1 << 16) | (qos << 17)
+
+
 def get_request_qos_policy(vllm_config=None):
     """Read the same typed config used by collective-communication QoS."""
     # Lazy import avoids loading the platform/config module when testing pools.

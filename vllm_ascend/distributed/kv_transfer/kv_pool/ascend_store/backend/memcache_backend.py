@@ -14,6 +14,7 @@ from vllm.config.utils import hash_config
 from vllm.distributed.utils import get_pp_indices
 from vllm.logger import logger
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.qos import copy_qos_flags, get_request_qos_policy
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     QOS_VALUE_MAX,
     QOS_VALUE_MIN,
@@ -290,6 +291,7 @@ class MemcacheBackend(Backend):
     ):
         _inject_device_ub_qos(extra_config)
         _validate_device_ub_qos()
+        self._qos_policy = None
         self.device_id = torch.npu.current_device() if device_id is None else device_id
         self._init_bm = init_bm
         self._lazy_init = lazy_init and _get_memcache_protocol() == "device_sdma"
@@ -301,6 +303,7 @@ class MemcacheBackend(Backend):
         self._checked_buffer_sizes: dict[int, int] = {}
 
         if not self._lazy_init:
+            self._enable_request_qos_channels()
             self.store = self._setup_store()
             self._store_initialized = True
 
@@ -320,9 +323,27 @@ class MemcacheBackend(Backend):
                 return
 
             logger.info("Initializing Memcache store. device_id=%d", self.device_id)
+            self._enable_request_qos_channels()
             self.store = self._setup_store()
             self._store_initialized = True
             self._register_buffers_if_needed()
+
+    def _enable_request_qos_channels(self) -> None:
+        """Open the 2/4/6 copy lanes before MemFabric joins the BM.
+
+        Metadata-only clients never create channels, so they leave the switch unset.
+        """
+        if not self._init_bm or self._qos_policy is not None:
+            return
+        policy = get_request_qos_policy()
+        if policy is None:
+            return
+        protocol = _get_memcache_protocol()
+        if protocol not in ("device_urma", "device_rdma"):
+            raise ValueError("MemCache request QoS supports device_urma and device_rdma")
+        os.environ["MF_DEVICE_REQUEST_QOS_ENABLE"] = "1"
+        self._qos_policy = policy
+        logger.info("Enabled MemCache request QoS lanes. protocol=%s", protocol)
 
     def _setup_store(self):
         try:
@@ -592,6 +613,22 @@ class MemcacheBackend(Backend):
         assert self.store is not None
         return self.store.batch_write_finish(keys, results)
 
+    def get_request(self, request_id, priority, keys, addrs, sizes):
+        if self._qos_policy is None:
+            return super().get_request(request_id, priority, keys, addrs, sizes)
+        qos = self._qos_policy.select(priority)
+        if self._qos_policy.log_enabled:
+            logger.info("KV_QOS request=%s priority=%s qos=%d op=get keys=%d", request_id, priority, qos, len(keys))
+        return self.get(keys, addrs, sizes, copy_flags=copy_qos_flags(qos))
+
+    def put_request(self, request_id, priority, keys, addrs, sizes):
+        if self._qos_policy is None:
+            return super().put_request(request_id, priority, keys, addrs, sizes)
+        qos = self._qos_policy.select(priority)
+        if self._qos_policy.log_enabled:
+            logger.info("KV_QOS request=%s priority=%s qos=%d op=put keys=%d", request_id, priority, qos, len(keys))
+        return self.put(keys, addrs, sizes, copy_flags=copy_qos_flags(qos))
+
     def get(
         self,
         key: list[str],
@@ -599,6 +636,7 @@ class MemcacheBackend(Backend):
         size: list[list[int]],
         *,
         memory_location: MemoryLocation | None = None,
+        copy_flags: int = 0,
     ):
         if memory_location is not None:
             return self._get_registered(key, addr, size, memory_location=memory_location)
@@ -613,7 +651,7 @@ class MemcacheBackend(Backend):
             return
         assert self.store is not None
         try:
-            res = self.store.batch_get_into_layers(key, addr, size, MmcDirect.COPY_G2L.value)
+            res = self.store.batch_get_into_layers(key, addr, size, MmcDirect.COPY_G2L.value, flags=copy_flags)
             failed_codes = [int(value) for value in res if value != 0]
             failed_count = len(failed_codes)
             if failed_count:
@@ -644,6 +682,7 @@ class MemcacheBackend(Backend):
         size: list[list[int]],
         *,
         memory_location: MemoryLocation | None = None,
+        copy_flags: int = 0,
     ) -> list[bool] | bool:
         if memory_location is not None and not (len(key) == len(addr) == len(size)):
             logger.error("Invalid HiSparse MemCache PUT metadata: expected one address and size per key")
@@ -652,7 +691,7 @@ class MemcacheBackend(Backend):
         assert self.store is not None
         try:
             direction = MmcDirect.COPY_H2G if memory_location is MemoryLocation.HOST else MmcDirect.COPY_L2G
-            res = self.store.batch_put_from_layers(key, addr, size, direction.value)
+            res = self.store.batch_put_from_layers(key, addr, size, direction.value, flags=copy_flags)
             if memory_location is not None:
                 res = require_aligned_batch_results("HiSparse Memcache PUT", key, res)
             failed_codes = [int(value) for value in res if value != 0]

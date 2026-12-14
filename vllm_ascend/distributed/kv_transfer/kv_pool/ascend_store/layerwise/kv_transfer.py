@@ -21,6 +21,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tr
     LayerwiseSessionTracker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVTransferThread
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ChunkedTokenDatabase, ReqMeta
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBatchReqMeta,
     LayerBlockRange,
@@ -29,7 +30,41 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     LayerTransferTask,
     SharedBlockData,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ChunkedTokenDatabase, ReqMeta
+
+
+def _task_copy_flags(task: LayerTransferTask) -> int:
+    priorities = {block_range.request.kv_priority for block_range in task.block_ranges}
+    priorities.discard(None)
+    if not priorities:
+        return 0
+    if len(priorities) != 1:
+        raise ValueError("one layerwise task mixes request qos")
+    qos = int(next(iter(priorities)))
+    if qos not in (2, 4, 6):
+        raise ValueError(f"request qos must be 2, 4 or 6, got {qos}")
+    return (1 << 16) | (qos << 17)
+
+
+def _copy_qos_groups(thread: KVTransferThread, groups: dict[int, list[tuple]], direction: int) -> int:
+    order = {0xD0000: 0, 0x90000: 1, 0x50000: 2}
+    for flags in sorted(groups, key=lambda item: order.get(item, 3)):
+        parts = groups[flags]
+        gvas = np.concatenate([part[0] for part in parts]) if len(parts) > 1 else parts[0][0]
+        addrs = np.concatenate([part[1] for part in parts]) if len(parts) > 1 else parts[0][1]
+        sizes = np.concatenate([part[2] for part in parts]) if len(parts) > 1 else parts[0][2]
+        res = thread._batch_copy_with_limits(
+            gvas,
+            addrs,
+            sizes,
+            direction,
+            thread.max_transfer_blocks,
+            thread.max_transfer_bytes,
+            flags=flags,
+        )
+        if res != 0:
+            return res
+    return 0
+
 
 _KVPOOL_RANGE_DEBUG_PREFIX = "[KVPOOL_RANGE_DEBUG]"
 
@@ -777,9 +812,7 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             return False
         physical_layer = transfer_tasks[0].layer_id
         has_any_save = False
-        all_gvas = []
-        all_addrs = []
-        all_sizes = []
+        qos_groups: dict[int, list[tuple]] = defaultdict(list)
         all_save_keys: list[str] = []
         write_finish_keys: list[str] = []
         for task in transfer_tasks:
@@ -793,22 +826,10 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
                 raise TypeError(f"Expected GVA layer metadata, got {type(req_meta).__name__}")
             all_save_keys.extend(shared.save_keys)
             write_finish_keys.extend(task.write_finish_keys)
-            all_gvas.append(req_meta.gvas_array)
-            all_addrs.append(req_meta.addr_array)
-            all_sizes.append(req_meta.size_array)
+            qos_groups[_task_copy_flags(task)].append((req_meta.gvas_array, req_meta.addr_array, req_meta.size_array))
         if has_any_save:
             self.sync_save_events[physical_layer].synchronize()
-            gvas_array = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
-            addr_array = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
-            size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
-            res = self._batch_copy_with_limits(
-                gvas_array,
-                addr_array,
-                size_array,
-                0,
-                self.max_transfer_blocks,
-                self.max_transfer_bytes,
-            )
+            res = _copy_qos_groups(self, qos_groups, 0)
             if res != 0:
                 return False
             if self.save_disabled.is_set():
@@ -1119,38 +1140,23 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
 
         all_req_ids: set[str] = set()
         last_chunk_req_ids: set[str] = set()
-        all_gvas = []
-        all_addrs = []
-        all_sizes = []
+        qos_groups: dict[int, list[tuple]] = defaultdict(list)
         for task, req_meta in task_metas:
             for req_id, is_last_chunk in zip(req_meta.req_ids, req_meta.is_last_chunks):
                 all_req_ids.add(req_id)
                 if is_last_chunk:
                     last_chunk_req_ids.add(req_id)
-            all_gvas.append(req_meta.gvas_array)
-            all_addrs.append(req_meta.addr_array)
-            all_sizes.append(req_meta.size_array)
+            qos_groups[_task_copy_flags(task)].append((req_meta.gvas_array, req_meta.addr_array, req_meta.size_array))
 
         self._stagger_h2d_submit(layer_id)
-        gvas_array = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
-        addr_array = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
-        size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
         if self.external_slot_release_waiter is not None:
             self.external_slot_release_waiter(layer_id)
-        res = self._batch_copy_with_limits(
-            gvas_array,
-            addr_array,
-            size_array,
-            1,
-            self.max_transfer_blocks,
-            self.max_transfer_bytes,
-        )
+        res = _copy_qos_groups(self, qos_groups, 1)
         if layer_id <= 2 or res != 0:
             logger.debug(
-                "load_thread: layer=%d groups=%d blocks=%d res=%d",
+                "load_thread: layer=%d qos_groups=%d res=%d",
                 layer_id,
-                len(all_gvas),
-                len(gvas_array),
+                len(qos_groups),
                 res,
             )
         if res != 0:

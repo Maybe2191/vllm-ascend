@@ -560,7 +560,10 @@ class KvTransferQosConfig:
         if "qos_priority" in extra:
             raise ValueError("ai_qos.kv_transfer conflicts with explicit qos_priority")
         if transfer.kv_connector == "AscendStoreConnector":
-            if extra.get("backend", "mooncake").lower() != "mooncake" or extra.get("use_layerwise", False):
+            backend = extra.get("backend", "mooncake").lower()
+            if backend == "memcache":
+                return
+            if backend != "mooncake" or extra.get("use_layerwise", False):
                 raise ValueError("KV QoS requires mooncake and use_layerwise=false")
 
 

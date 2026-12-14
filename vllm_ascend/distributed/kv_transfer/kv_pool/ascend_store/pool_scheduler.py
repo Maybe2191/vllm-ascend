@@ -762,6 +762,10 @@ class BaseKVPoolScheduler(ABC):
                     if req_meta is not None:
                         meta.add_request(req_meta)
 
+        if self.qos_policy is not None:
+            for req_meta in meta.requests:
+                if req_meta.kv_priority is None:
+                    req_meta.kv_priority = request_priorities[req_meta.req_id]
         # Layerwise transfer uses the request tracker's block tables. Only
         # bulk transfer can consume and pin Core's standalone checkpoints.
         if self.use_layerwise:
